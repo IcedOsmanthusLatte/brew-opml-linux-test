@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<opml version="1.0">
+<head>
+  <title>My feeds</title>
+</head>
+<body>
+<outline text="Feeds" title="Feeds">
+  <outline text="Readwise &amp; Reader Changelog" title="Readwise &amp; Reader Changelog"  type="rss" xmlUrl="https://docs.readwise.io/changelog/rss" />
+  <outline text="The GitHub Blog" title="The GitHub Blog" category="Websites" type="rss" xmlUrl="https://github.blog/feed/" />
+  <outline text="Short Ruby Newsletter" title="Short Ruby Newsletter" category="Newsletter" type="rss" xmlUrl="https://rss.beehiiv.com/feeds/X67SCnFvlW.xml" />
+  <outline text="Top stories - Google News" title="Top stories - Google News" category="Websites" type="rss" xmlUrl="https://news.google.com/rss?ceid=US:en&amp;gl=US&amp;hl=en-US" />
+</outline>
+</body>
+</opml>

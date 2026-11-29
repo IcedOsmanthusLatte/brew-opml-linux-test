@@ -1,0 +1,67 @@
+name: Readwise OPML in RSS Guard
+
+on:
+  push:
+    branches: [readwise-opml-background]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Verify input and install the isolated display
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          printf '%s  %s\n' 'a31de03e5726681f60bb943e105c83ae788e4d4b476c2905ec76de7ec5b4e591' 'readwise-guard/Reader_Feeds.opml' | sha256sum -c
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            xvfb xauth dbus-x11 at-spi2-core python3-pyatspi \
+            xdotool imagemagick openbox fonts-dejavu-core \
+            libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 \
+            libxcb-keysyms1 libxcb-render-util0
+          cat /etc/os-release > evidence/os-release.txt
+
+      - name: Prepare the pinned official RSS Guard 5.3.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          installer="$RUNNER_TEMP/rssguard-5.3.0.AppImage"
+          curl --fail --show-error --silent --location --retry 3 --max-time 100 \
+            https://github.com/martinrotter/rssguard/releases/download/5.3.0/rssguard-5.3.0-text-qt5-linux64.AppImage \
+            --output "$installer"
+          printf '%s  %s\n' '82d16bc36c2e87f407818b294fcf44f4071413f097e84dba2311378143bd8ccc' "$installer" | sha256sum -c
+          chmod +x "$installer"
+          cd "$RUNNER_TEMP"
+          "$installer" --appimage-extract >/dev/null
+
+      - name: Import the same unmodified file into two empty profiles
+        shell: bash
+        env:
+          QT_LINUX_ACCESSIBILITY_ALWAYS_ON: "1"
+          QT_ACCESSIBILITY: "1"
+          QT_QPA_PLATFORM: xcb
+          LC_ALL: C.UTF-8
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s '-screen 0 1440x1000x24' dbus-run-session -- \
+            /usr/bin/python3 readwise-guard/run_guard_readwise.py \
+            "$RUNNER_TEMP/squashfs-root/AppRun" readwise-guard/Reader_Feeds.opml evidence/readwise \
+            --sha256 a31de03e5726681f60bb943e105c83ae788e4d4b476c2905ec76de7ec5b4e591
+
+      - name: Retain exports and native evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rssguard-readwise-evidence
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
