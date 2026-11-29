@@ -23,6 +23,7 @@ import pyatspi
 
 
 TITLE_CELLS = {"table cell", "tree item", "table row", "list item"}
+TABLE_ROLES = {"tree", "table", "tree table"}
 
 
 class ArticleText(HTMLParser):
@@ -165,20 +166,47 @@ def choose_feed(subscription):
     return guard.find(subscription["name"], TITLE_CELLS, root=tree, seconds=8)
 
 
-def article_table():
-    for node in guard.hits(roles={"table", "tree table"}):
-        try:
-            table = node.queryTable()
-            if table.nRows and table.nColumns > 1:
-                for index in range(table.nColumns):
-                    head = table.getColumnHeader(index)
-                    if head and guard.normalized(head.name) == "title":
-                        cell = table.getAccessibleAt(0, index)
-                        if cell and cell.name:
-                            return cell, cell.name
-        except Exception:
-            continue
+def available_headers(node):
+    return [child.name for child in node
+            if child and child.getRoleName() == "table column header"]
+
+
+def find_article_list():
+    for node in guard.hits(roles=TABLE_ROLES):
+        headers = set(map(guard.normalized, available_headers(node)))
+        if {"title", "published", "contents"} <= headers:
+            return node
     return None
+
+
+def article_cells(view, expected_by_title):
+    """Return matching visible cells in on-screen display order."""
+    matches = []
+    for cell in guard.hits(roles=TITLE_CELLS, root=view):
+        if guard.normalized(cell.name) in expected_by_title:
+            try:
+                rect = guard.bounds(cell)
+                matches.append((rect.y, rect.x, cell))
+            except RuntimeError:
+                continue
+    return sorted(matches, key=lambda row: row[:2])
+
+
+def first_visible_article(view, expected_by_title):
+    try:
+        table = view.queryTable()
+        if table.nRows and table.nColumns > 1:
+            for index in range(table.nColumns):
+                head = table.getColumnHeader(index)
+                if head and guard.normalized(head.name) == "title":
+                    cell = table.getAccessibleAt(0, index)
+                    if cell and guard.normalized(cell.name) in expected_by_title:
+                        guard.bounds(cell)
+                        return cell
+    except Exception:
+        pass
+    matches = article_cells(view, expected_by_title)
+    return matches[0][2] if matches else None
 
 
 def selected_article_text(expected):
@@ -203,48 +231,51 @@ def selected_article_text(expected):
 
 
 def read_first(subscription, articles, proof, index):
-    guard.click(choose_feed(subscription))
-    expected_by_title = {guard.normalized(row["title"]): row for row in articles}
-
-    def matching_first():
-        first = article_table()
-        return first if first and guard.normalized(first[1]) in expected_by_title else None
-
+    evidence = {"source": subscription["url"], "stored_item_count": len(articles), "body_rendered": False}
+    screenshot = f"article-{index}"
     try:
-        node, title = guard.wait_for("The first visible title was not found in this feed", matching_first, seconds=8)
-    except TimeoutError:
-        # Some Qt5 accessibility builds expose cells, but omit table header relations.
-        fallbacks = []
-        for view in guard.hits(roles={"table", "tree table"}):
-            for cell in guard.hits(roles=TITLE_CELLS, root=view):
-                if guard.normalized(cell.name) in expected_by_title:
-                    try:
-                        rect = guard.bounds(cell)
-                        fallbacks.append((rect.y, rect.x, cell))
-                    except RuntimeError:
-                        continue
-        if not fallbacks:
-            raise
-        node = min(fallbacks, key=lambda row: row[:2])[2]
-        title = node.name
-    chosen = expected_by_title[guard.normalized(title)]
-    guard.click(node)
-    try:
-        rendered = guard.wait_for("Article pane did not match stored item content",
-                                  lambda: selected_article_text(chosen["contents"]), seconds=4)
-    except TimeoutError:
-        guard.xdo("key", "--clearmodifiers", "ctrl+3")
+        feed_cell = choose_feed(subscription)
+        evidence["selected_feed_display_name"] = feed_cell.name
+        evidence["selected_feed_accessibility_role"] = feed_cell.getRoleName()
+        guard.click(feed_cell)
+        view = guard.wait_for("Could not identify the Qt article list by its column headers", find_article_list)
+        evidence["article_list_role"] = view.getRoleName()
+        evidence["article_list_headers"] = available_headers(view)
+        # RSS Guard's own shortcut focuses the article list before its native Home navigation.
+        guard.xdo("key", "--clearmodifiers", "ctrl+2")
+        guard.xdo("key", "--clearmodifiers", "Home")
+        expected_by_title = {guard.normalized(row["title"]): row for row in articles}
+        node = guard.wait_for("The first visible title was not found in this feed",
+                              lambda: first_visible_article(view, expected_by_title), seconds=10)
+        chosen = expected_by_title[guard.normalized(node.name)]
+        evidence.update({"selected_first_visible_title": node.name, "stored_item_title": chosen["title"],
+                         "stored_item_url": chosen["url"]})
+        guard.click(node)
         try:
-            rendered = guard.wait_for("Focused article pane did not expose stored item content",
+            rendered = guard.wait_for("Article pane did not match stored item content",
                                       lambda: selected_article_text(chosen["contents"]), seconds=4)
         except TimeoutError:
-            rendered = None
-    screenshot = f"article-{index}"
-    guard.capture(proof, screenshot)
-    return {"source": subscription["url"], "selected_first_visible_title": title,
-            "stored_item_title": chosen["title"], "stored_item_url": chosen["url"],
-            "stored_item_count": len(articles), "body_rendered": rendered is not None,
-            "rendered_text_evidence": rendered, "screenshot": f"{screenshot}.png"}
+            guard.xdo("key", "--clearmodifiers", "ctrl+3")
+            try:
+                rendered = guard.wait_for("Focused article pane did not expose stored item content",
+                                          lambda: selected_article_text(chosen["contents"]), seconds=4)
+            except TimeoutError:
+                rendered = None
+        evidence["body_rendered"] = rendered is not None
+        evidence["rendered_text_evidence"] = rendered
+    except Exception as error:
+        evidence["error"] = f"{type(error).__name__}: {error}"
+    # Retain the article pane screenshot even when its rendered text is unavailable.
+    try:
+        guard.capture(proof, screenshot)
+        evidence["screenshot"] = f"{screenshot}.png"
+        if not evidence["body_rendered"]:
+            names = proof / f"{screenshot}-accessibility.txt"
+            guard.record_accessibility_tree(names)
+            evidence["accessibility_diagnostic"] = names.name
+    except Exception as error:
+        evidence["capture_error"] = f"{type(error).__name__}: {error}"
+    return evidence
 
 
 def run_round(app, source, input_rows, sha, proof, round_number):
