@@ -1,0 +1,185 @@
+import { spawn } from 'node:child_process';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import { setTimeout as pause } from 'node:timers/promises';
+
+const { FEVER_LAB_URL: base, FEVER_LAB_READER: reader, FEVER_LAB_PROFILE: profile, FEVER_LAB_OUTPUT: output,
+  FEVER_LAB_DEBUG_PORT: port, FEVER_LAB_USER: user, FEVER_LAB_PASSWORD: password } = process.env;
+const titles = { same: 'Shared Article', read: 'Desktop Read Article', control: 'Unchanged Article', online: 'Online Control Article' };
+const result = { complete: false, checkpoints: {} };
+
+async function until(description, check, ms = 16000) {
+  const deadline = Date.now() + ms;
+  let lastError;
+  while (Date.now() < deadline) {
+    try { const value = await check(); if (value) return value; } catch (error) { lastError = error; }
+    await pause(220);
+  }
+  throw new Error(`${description}${lastError ? `: ${lastError.message}` : ''}`);
+}
+
+async function lab(path) {
+  const response = await fetch(base + path, { signal: AbortSignal.timeout(7000) });
+  if (!response.ok) throw new Error(`${path.split('?')[0]} returned ${response.status}`);
+  return response.json();
+}
+
+async function renderer() {
+  const reply = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(2500) });
+  const target = (await reply.json()).find(page => page.type === 'page' && page.url.startsWith('file:') && page.url.includes('app.asar'));
+  if (!target) return null;
+  const socket = new WebSocket(target.webSocketDebuggerUrl);
+  await once(socket, 'open');
+  let id = 0;
+  const callbacks = new Map();
+  socket.addEventListener('message', ({ data }) => {
+    const message = JSON.parse(data);
+    const callback = callbacks.get(message.id);
+    if (!callback) return;
+    callbacks.delete(message.id);
+    if (message.error) callback.reject(new Error(message.error.message));
+    else callback.resolve(message.result);
+  });
+  const send = (method, params = {}) => new Promise((resolve, reject) => {
+    callbacks.set(++id, { resolve, reject });
+    socket.send(JSON.stringify({ id, method, params }));
+  });
+  const evaluate = async expression => {
+    const payload = await send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+    if (payload.exceptionDetails) throw new Error(payload.exceptionDetails.text);
+    return payload.result.value;
+  };
+  return { send, evaluate, close: () => socket.close() };
+}
+
+function startReader() {
+  return spawn(reader, [`--user-data-dir=${profile}`, `--remote-debugging-port=${port}`, '--remote-debugging-address=127.0.0.1',
+    '--lang=en-US', '--disable-gpu', '--no-sandbox', '--disable-background-networking'], { stdio: 'ignore' });
+}
+
+async function stopReader(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, 'exit');
+  child.kill('SIGTERM');
+  await Promise.race([exited, pause(4500)]);
+  if (child.exitCode === null && child.signalCode === null) throw new Error('Reader did not stop cleanly');
+}
+
+async function clickText(page, text, selector = 'button') {
+  return page.evaluate(`(() => {
+    const node = [...document.querySelectorAll(${JSON.stringify(selector)})]
+      .find(el => el.getClientRects().length && el.textContent.trim() === ${JSON.stringify(text)} && !el.disabled);
+    if (!node) return false;
+    node.click(); return true;
+  })()`);
+}
+
+async function clickSelector(page, selector) {
+  return page.evaluate(`(() => {const el = document.querySelector(${JSON.stringify(selector)}); if (!el || el.disabled) return false; el.click(); return true;})()`);
+}
+
+async function seedClient(page) {
+  await until('Blank Fluent library', () => page.evaluate('document.body.innerText.includes("No articles")'));
+  result.initial_client_empty = true;
+  await until('Open Settings', () => clickSelector(page, 'button[title="Settings"]'));
+  await until('Service tab', () => clickText(page, 'Service', 'button, [role="tab"]'));
+  await until('Service dropdown', () => clickSelector(page, '[role="combobox"]'));
+  await until('Fever option', () => clickText(page, 'Fever API', '[role="option"], button, span'));
+  for (const [name, value] of Object.entries({ endpoint: base + '/fever', username: user, password })) {
+    await until(`${name} field`, () => page.evaluate(`(() => {const el=document.querySelector('input[name="${name}"]');if(!el)return false;el.focus();return true;})()`));
+    await page.send('Input.insertText', { text: value });
+  }
+  await until('Confirm Fever settings', () => clickText(page, 'Confirm'));
+  await until('Fever sync reaches backend', async () => (await lab('/events')).some(row => row.query_fields.includes('items')));
+  await until('Exit settings', () => clickSelector(page, 'button[title="Exit settings"]'));
+}
+
+async function readerRows(page) {
+  return page.evaluate(`Object.fromEntries(Object.entries(${JSON.stringify(titles)}).map(([key, title]) => {
+    const heading = [...document.querySelectorAll('.title')].find(node => node.getClientRects().length && node.textContent.trim() === title);
+    let card = heading?.parentElement;
+    for (let i = 0; card && !card.querySelector('.info') && i < 5; i++) card = card.parentElement;
+    const info = card?.querySelector('.info');
+    return [key, info ? {read:!info.querySelector('.read-indicator'), star:!!info.querySelector('.starred-indicator')} : null];
+  }))`);
+}
+
+async function act(page, key, label) {
+  const position = await until(`${key} card coordinates`, () => page.evaluate(`(() => {
+    const h=[...document.querySelectorAll('.title')].find(e=>e.getClientRects().length && e.textContent.trim()===${JSON.stringify(titles[key])});
+    if(!h)return null;h.scrollIntoView({block:'nearest'});const r=h.getBoundingClientRect();return {x:r.left+4,y:r.top+r.height/2};
+  })()`));
+  await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...position, button: 'right', buttons: 2, clickCount: 1 });
+  await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...position, button: 'right', buttons: 0, clickCount: 1 });
+  await until(`${key}: ${label}`, () => clickText(page, label, 'button, [role="menuitem"]'));
+}
+
+async function checkpoint(page, name) {
+  const client = await until('Four visible article rows', async () => {
+    const rows = await readerRows(page);
+    return Object.values(rows).length === 4 && Object.values(rows).every(Boolean) ? rows : null;
+  });
+  const server = await lab('/observe');
+  result.checkpoints[name] = { utc: new Date().toISOString(), client, server };
+  return result.checkpoints[name];
+}
+
+function expect(predicate, reason) {
+  if (!predicate) throw new Error(reason);
+}
+
+function checked(state, read, star) {
+  return state?.read === read && state?.star === star;
+}
+
+await mkdir(profile, { recursive: true });
+let child;
+let page;
+try {
+  child = startReader();
+  page = await until('Fluent Renderer', renderer);
+  await seedClient(page);
+  const initial = await checkpoint(page, 'initial');
+  expect(['client','server'].every(side => Object.values(initial[side]).every(item => checked(item,false,false))), 'Baseline articles must be unread and unstarred in both views');
+  await act(page, 'online', 'Star');
+  await act(page, 'online', 'Mark as read');
+  await until('Both online mutations arrive', async () => checked((await lab('/observe')).online,true,true));
+  const online = await checkpoint(page, 'online_control');
+  expect(checked(online.client.online,true,true) && checked(online.server.online,true,true), 'Online control did not match');
+  await lab('/network?offline');
+  await act(page, 'same', 'Star');
+  await act(page, 'read', 'Mark as read');
+  await until('Both native offline writes hit disconnected transport', async () => {
+    const writes = (await lab('/events')).filter(event => !event.online).map(event => event.write);
+    return writes.includes('read') && writes.includes('saved');
+  });
+  await lab('/remote?item=same&as=read');
+  await lab('/remote?item=read&as=saved');
+  const off = await checkpoint(page, 'offline_disjoint_mutations');
+  expect(checked(off.client.same,false,true) && checked(off.server.same,true,false) && checked(off.client.read,true,false) && checked(off.server.read,false,true), 'Divergent edits were not independently reproduced');
+  const reconnect = await lab('/network?online');
+  await checkpoint(page, 'restored_before_refresh');
+  await until('Click native refresh', () => clickSelector(page, 'button[title="Refresh"]'));
+  await until('Refresh obtains remote state sets', async () => {
+    const queries = (await lab('/events')).slice(reconnect.events).filter(event => event.online).flatMap(event => event.query_fields);
+    return queries.includes('unread_item_ids') && queries.includes('saved_item_ids');
+  });
+  await pause(1200);
+  await checkpoint(page, 'after_refresh');
+  page.close(); page = null;
+  await stopReader(child);
+  child = startReader();
+  page = await until('Fluent Renderer after restart', renderer);
+  const restarted = await checkpoint(page, 'after_restart');
+  expect(['client','server'].every(side => checked(restarted[side].control,false,false) && checked(restarted[side].online,true,true)), 'Control articles changed unexpectedly');
+  result.transport = await lab('/events');
+  result.complete = true;
+} catch (error) {
+  result.error = error.message.split(password).join('[redacted]');
+  process.exitCode = 1;
+} finally {
+  page?.close();
+  try { await stopReader(child); } catch { result.complete = false; process.exitCode = 1; }
+  result.process_closed = child?.exitCode !== null || child?.signalCode !== null;
+  await writeFile(output, JSON.stringify(result, null, 2) + '\n');
+}
