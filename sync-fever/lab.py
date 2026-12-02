@@ -10,6 +10,7 @@ from http.cookiejar import CookieJar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import build_opener, HTTPCookieProcessor, ProxyHandler, Request
 import base64
@@ -58,8 +59,12 @@ def docker(*args, check=True, timeout=85):
 
 
 def request(url, data=None, *, opener=LOCAL, headers=None, method=None):
-    with opener.open(Request(url, data=data, headers=headers or {}, method=method), timeout=7) as r:
-        return r.read(), r.url
+    req = Request(url, data=data, headers=headers or {}, method=method)
+    try:
+        with opener.open(req, timeout=7) as r:
+            return r.read(), r.url
+    except HTTPError as error:
+        raise RuntimeError(f"{req.get_method()} {urlsplit(url).path}: HTTP {error.code}") from None
 
 
 def until(description, fn, timeout=35):
@@ -157,6 +162,7 @@ def backend(stack, family, round_no, seed_url, database):
     stack.callback(docker, "rm", "-fv", name, check=False)
     if family == "FreshRSS":
         docker("run", "-d", "--name", name, "--network", PREFIX, "-p", f"127.0.0.1:{hostport}:80",
+               "-e", f"INTERNAL_HOST_ALLOWLIST={urlsplit(seed_url).netloc}",
                "-e", "FRESHRSS_INSTALL=--db-type sqlite --default-user syncfixture --language en --api-enabled",
                "-e", f"FRESHRSS_USER=--user {USER} --password {PASSWORD} --api-password {API_PASSWORD} --no-default-feeds", IMAGES[family])
         endpoint = base + "/api/fever.php"
@@ -184,7 +190,7 @@ def backend(stack, family, round_no, seed_url, database):
         login, login_url = request(base + "/login", opener=browser)
         post_form(browser, base, urlsplit(login_url).path, login, {"username": USER, "password": PASSWORD})
         integrations, _ = request(base + "/integrations", opener=browser)
-        post_form(browser, base, "/integrations", integrations, {"fever_enabled": "1", "fever_username": USER, "fever_password": API_PASSWORD})
+        post_form(browser, base, "/integration", integrations, {"fever_enabled": "1", "fever_username": USER, "fever_password": API_PASSWORD})
         endpoint = base + "/fever/"
         until("Miniflux Fever", lambda: fever(endpoint))
         assert not fever(endpoint, "&feeds")["feeds"]
