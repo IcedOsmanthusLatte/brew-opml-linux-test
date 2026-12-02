@@ -13,5 +13,5 @@ curl --fail --location --silent --show-error --max-time 90 --output "$root/Fluen
 printf '%s  %s\n' 555bd609f4131f5f99e89207eaf65ee93683916acade50320835783f7db4eb4a "$root/Fluent.AppImage" | sha256sum -c -
 chmod u+x "$root/Fluent.AppImage"
 (cd "$root" && ./Fluent.AppImage --appimage-extract >/dev/null)
-printf '%s\n' 'Starting release-pinned Ubuntu Fever lab with the isolated synthetic feed and native desktop controls.'
+printf '%s\n' 'Starting release-pinned Ubuntu Fever lab with native desktop and renderer-label checks.'
 xvfb-run -a -s '-screen 0 1440x900x24' python3 sync-fever/lab.py "$root" "$root/squashfs-root/AppRun" evidence
