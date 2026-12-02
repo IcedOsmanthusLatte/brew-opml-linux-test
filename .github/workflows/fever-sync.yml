@@ -1,0 +1,29 @@
+name: Offline Fever synchronization
+
+on:
+  push:
+    branches: [sync/fever-offline-20261202]
+    paths:
+      - 'sync-fever/**'
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Exercise Fluent Reader and two disposable Fever backends
+        run: bash sync-fever/run.sh
+      - name: Retain only sanitized proof
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fever-observations
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 7
