@@ -239,11 +239,23 @@ def control(endpoint, ids, state):
             body = self.rfile.read(min(int(self.headers["Content-Length"]), 16_384))
             flags = parse_qs(body.decode())
             event = {"utc": utc(), "online": state["online"], "query_fields": sorted(parse_qs(urlsplit(self.path).query, keep_blank_values=True)), "write": flags.get("as", [None])[0]}
+            number = flags.get("id", [None])[0]
+            event["item_alias"] = next((label for label, value in ids.items() if number == value), None)
             state["records"].append(event)
             if not event["online"]:
                 self.close_connection = True
                 return
-            payload, _ = request(endpoint + "?" + urlsplit(self.path).query, body, headers={"Content-Type": "application/x-www-form-urlencoded"})
+            req = Request(endpoint + "?" + urlsplit(self.path).query, body, headers={"Content-Type": "application/x-www-form-urlencoded"})
+            try:
+                with LOCAL.open(req, timeout=7) as upstream:
+                    payload = upstream.read()
+                    event["upstream_http"] = upstream.status
+                event["upstream_auth"] = json.loads(payload).get("auth")
+                event["received_utc"] = utc()
+            except (HTTPError, OSError, ValueError) as exc:
+                event["upstream_error"] = exc.code if isinstance(exc, HTTPError) else type(exc).__name__
+                self.reply(502, b"{}")
+                return
             self.reply(200, payload)
 
     return FaultSwitch
