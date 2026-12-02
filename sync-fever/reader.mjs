@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -68,7 +69,9 @@ async function stopReader(child) {
 async function clickText(page, text, selector = 'button') {
   return page.evaluate(`(() => {
     const node = [...document.querySelectorAll(${JSON.stringify(selector)})]
-      .find(el => el.getClientRects().length && el.textContent.trim() === ${JSON.stringify(text)} && !el.disabled);
+      .find(el => el.getClientRects().length && !el.disabled && [el.innerText, el.textContent, el.title,
+        el.getAttribute('aria-label'), el.getAttribute('data-content')].some(value =>
+        value?.trim().split(/\\s+/).join(' ') === ${JSON.stringify(text)}));
     if (!node) return false;
     node.click(); return true;
   })()`);
@@ -82,7 +85,7 @@ async function seedClient(page) {
   await until('Blank Fluent library', () => page.evaluate('document.body.innerText.includes("No articles")'));
   result.initial_client_empty = true;
   await until('Open Settings', () => clickSelector(page, 'button[title="Settings"]'));
-  await until('Service tab', () => clickText(page, 'Service', 'button, [role="tab"]'));
+  await until('Service tab', () => clickText(page, 'Service', 'button, [role="tab"]'), 5000);
   await until('Service dropdown', () => clickSelector(page, '[role="combobox"]'));
   await until('Fever option', () => clickText(page, 'Fever API', '[role="option"], button, span'));
   for (const [name, value] of Object.entries({ endpoint: base + '/fever', username: user, password })) {
@@ -138,7 +141,24 @@ let page;
 try {
   child = startReader();
   page = await until('Fluent Renderer', renderer);
-  await seedClient(page);
+  try {
+    await seedClient(page);
+    result.connection_setup = 'Native settings form';
+  } catch (error) {
+    if (error.message !== 'Service tab' || !result.initial_client_empty) throw error;
+    result.connection_setup = 'Native preference bridge, then app restart and native Refresh';
+    result.service_tab_labels = await page.evaluate(`Array.from(document.querySelectorAll('[role="tab"]')).slice(0,10)
+      .map(el => ({content:el.getAttribute('data-content'), visible:!!el.getClientRects().length,
+                  label:el.getAttribute('aria-label')}))`);
+    const configs = { type: 1, endpoint: base + '/fever', username: user, fetchLimit: 250,
+      apiKey: createHash('md5').update(`${user}:${password}`).digest('hex') };
+    await page.evaluate(`window.settings.setServiceConfigs(${JSON.stringify(configs)})`);
+    page.close(); page = null;
+    await stopReader(child);
+    child = startReader();
+    page = await until('Fluent Renderer after configuring Fever', renderer);
+    await until('Native Refresh with stored Fever configuration', () => clickSelector(page, 'button[title="Refresh"]'));
+  }
   const initial = await checkpoint(page, 'initial');
   expect(['client','server'].every(side => Object.values(initial[side]).every(item => checked(item,false,false))), 'Baseline articles must be unread and unstarred in both views');
   await act(page, 'online', 'Star');
