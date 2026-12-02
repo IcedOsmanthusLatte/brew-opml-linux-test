@@ -187,8 +187,8 @@ def backend(stack, family, round_no, seed_url, database):
         assert b"2.3.6" in version
         assert not json.loads(request(base + "/v1/feeds", headers=auth)[0])
         browser = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()))
-        login, login_url = request(base + "/login", opener=browser)
-        post_form(browser, base, urlsplit(login_url).path, login, {"username": USER, "password": PASSWORD})
+        login, _ = request(base + "/", opener=browser)
+        post_form(browser, base, "/login", login, {"username": USER, "password": PASSWORD})
         integrations, _ = request(base + "/integrations", opener=browser)
         post_form(browser, base, "/integration", integrations, {"fever_enabled": "1", "fever_username": USER, "fever_password": API_PASSWORD})
         endpoint = base + "/fever/"
