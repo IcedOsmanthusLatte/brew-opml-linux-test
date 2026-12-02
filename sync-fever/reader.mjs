@@ -8,6 +8,7 @@ const { FEVER_LAB_URL: base, FEVER_LAB_READER: reader, FEVER_LAB_PROFILE: profil
   FEVER_LAB_DEBUG_PORT: port, FEVER_LAB_USER: user, FEVER_LAB_PASSWORD: password } = process.env;
 const titles = { same: 'Shared Article', read: 'Desktop Read Article', control: 'Unchanged Article', online: 'Online Control Article' };
 const result = { complete: false, checkpoints: {} };
+const refreshButton = 'nav button[title^="Refresh"], nav button[aria-label^="Refresh"], nav button:has([data-icon-name="Refresh"])';
 
 async function until(description, check, ms = 16000) {
   const deadline = Date.now() + ms;
@@ -71,7 +72,7 @@ async function clickText(page, text, selector = 'button') {
     const node = [...document.querySelectorAll(${JSON.stringify(selector)})]
       .find(el => el.getClientRects().length && !el.disabled && [el.innerText, el.textContent, el.title,
         el.getAttribute('aria-label'), el.getAttribute('data-content')].some(value =>
-        value?.trim().split(/\\s+/).join(' ') === ${JSON.stringify(text)}));
+        value?.trim().split(/\\s+/).join(' ').replace(/ xx$/, '') === ${JSON.stringify(text)}));
     if (!node) return false;
     node.click(); return true;
   })()`);
@@ -85,7 +86,8 @@ async function seedClient(page) {
   await until('Blank Fluent library', () => page.evaluate('document.body.innerText.includes("No articles")'));
   result.initial_client_empty = true;
   await until('Open Settings', () => clickSelector(page, 'button[title="Settings"]'));
-  await until('Service tab', () => clickText(page, 'Service', 'button, [role="tab"]'), 5000);
+  await until('Service tab', async () => (await clickSelector(page, 'button[data-content^="Service "], button:has([data-icon-name="CloudImportExport"])')) ||
+    (await clickText(page, 'Service', 'button, [role="tab"]')), 5000);
   await until('Service dropdown', () => clickSelector(page, '[role="combobox"]'));
   await until('Fever option', () => clickText(page, 'Fever API', '[role="option"], button, span'));
   for (const [name, value] of Object.entries({ endpoint: base + '/fever', username: user, password })) {
@@ -153,11 +155,13 @@ try {
     const configs = { type: 1, endpoint: base + '/fever', username: user, fetchLimit: 250,
       apiKey: createHash('md5').update(`${user}:${password}`).digest('hex') };
     await page.evaluate(`window.settings.setServiceConfigs(${JSON.stringify(configs)})`);
+    await until('Native preferences saved', () => page.evaluate('window.settings.getServiceConfigs()?.type === 1'));
     page.close(); page = null;
     await stopReader(child);
     child = startReader();
     page = await until('Fluent Renderer after configuring Fever', renderer);
-    await until('Native Refresh with stored Fever configuration', () => clickSelector(page, 'button[title="Refresh"]'));
+    await until('Fluent startup fetches through the stored Fever configuration', async () =>
+      (await lab('/events')).some(event => event.online && event.query_fields.includes('items')));
   }
   const initial = await checkpoint(page, 'initial');
   expect(['client','server'].every(side => Object.values(initial[side]).every(item => checked(item,false,false))), 'Baseline articles must be unread and unstarred in both views');
@@ -179,7 +183,7 @@ try {
   expect(checked(off.client.same,false,true) && checked(off.server.same,true,false) && checked(off.client.read,true,false) && checked(off.server.read,false,true), 'Divergent edits were not independently reproduced');
   const reconnect = await lab('/network?online');
   await checkpoint(page, 'restored_before_refresh');
-  await until('Click native refresh', () => clickSelector(page, 'button[title="Refresh"]'));
+  await until('Click native refresh', () => clickSelector(page, refreshButton));
   await until('Refresh obtains remote state sets', async () => {
     const queries = (await lab('/events')).slice(reconnect.events).filter(event => event.online).flatMap(event => event.query_fields);
     return queries.includes('unread_item_ids') && queries.includes('saved_item_ids');
@@ -196,10 +200,19 @@ try {
   result.complete = true;
 } catch (error) {
   result.error = error.message.split(password).join('[redacted]');
+  try {
+    result.visible_ui_at_failure = page && await page.evaluate(`({
+      settingsVisible: !!document.querySelector('.settings-container'),
+      navigationButtons: Array.from(document.querySelectorAll('nav button')).filter(el=>el.getClientRects().length)
+        .slice(0,15).map(el=>({title:el.title, disabled:el.disabled, icon:el.querySelector('[data-icon-name]')?.getAttribute('data-icon-name')})),
+      visibleFixtureTitles: Array.from(document.querySelectorAll('.title')).filter(el=>el.getClientRects().length &&
+        ${JSON.stringify(Object.values(titles))}.includes(el.textContent.trim())).map(el=>el.textContent.trim())
+    })`);
+  } catch { /* The native process may have exited already. */ }
   process.exitCode = 1;
 } finally {
   page?.close();
   try { await stopReader(child); } catch { result.complete = false; process.exitCode = 1; }
-  result.process_closed = child?.exitCode !== null || child?.signalCode !== null;
+  result.process_closed = Boolean(child && (child.exitCode !== null || child.signalCode !== null));
   await writeFile(output, JSON.stringify(result, null, 2) + '\n');
 }
