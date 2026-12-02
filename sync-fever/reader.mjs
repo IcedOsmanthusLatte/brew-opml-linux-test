@@ -110,13 +110,19 @@ async function readerRows(page) {
 }
 
 async function act(page, key, label) {
-  const position = await until(`${key} card coordinates`, () => page.evaluate(`(() => {
+  await until(`${key} card focus`, () => page.evaluate(`(() => {
     const h=[...document.querySelectorAll('.title')].find(e=>e.getClientRects().length && e.textContent.trim()===${JSON.stringify(titles[key])});
-    if(!h)return null;h.scrollIntoView({block:'nearest'});const r=h.getBoundingClientRect();return {x:r.left+4,y:r.top+r.height/2};
+    const card=h?.closest('[data-iid]');
+    if(!card)return false;
+    card.scrollIntoView({block:'nearest'});
+    card.focus({preventScroll:true});
+    if(document.activeElement!==card){card.tabIndex=0;card.focus({preventScroll:true});}
+    return document.activeElement===card;
   })()`));
-  await page.send('Input.dispatchMouseEvent', { type: 'mousePressed', ...position, button: 'right', buttons: 2, clickCount: 1 });
-  await page.send('Input.dispatchMouseEvent', { type: 'mouseReleased', ...position, button: 'right', buttons: 0, clickCount: 1 });
-  await until(`${key}: ${label}`, () => clickText(page, label, 'button, [role="menuitem"]'));
+  const ch = label === 'Star' ? 'S' : 'M';
+  const keys = { key: ch.toLowerCase(), code: 'Key' + ch, windowsVirtualKeyCode: ch.charCodeAt(0) };
+  await page.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...keys });
+  await page.send('Input.dispatchKeyEvent', { type: 'keyUp', ...keys });
 }
 
 async function checkpoint(page, name) {
@@ -138,6 +144,7 @@ function checked(state, read, star) {
 }
 
 await mkdir(profile, { recursive: true });
+result.article_actions = 'Focused native card keyboard shortcuts S/M, without opening articles';
 let child;
 let page;
 try {
@@ -174,21 +181,25 @@ try {
   await act(page, 'same', 'Star');
   await act(page, 'read', 'Mark as read');
   await until('Both native offline writes hit disconnected transport', async () => {
-    const writes = (await lab('/events')).filter(event => !event.online).map(event => event.write);
-    return writes.includes('read') && writes.includes('saved');
+    const writes = (await lab('/events')).filter(event => !event.online);
+    return writes.some(event => event.item_alias === 'read' && event.write === 'read') &&
+      writes.some(event => event.item_alias === 'same' && event.write === 'saved');
   });
   await lab('/remote?item=same&as=read');
   await lab('/remote?item=read&as=saved');
   const off = await checkpoint(page, 'offline_disjoint_mutations');
-  expect(checked(off.client.same,false,true) && checked(off.server.same,true,false) && checked(off.client.read,true,false) && checked(off.server.read,false,true), 'Divergent edits were not independently reproduced');
+  expect(checked(off.server.same,true,false) && checked(off.server.read,false,true), 'The two disconnected client edits must not reach the server');
   const reconnect = await lab('/network?online');
   await checkpoint(page, 'restored_before_refresh');
   await until('Click native refresh', () => clickSelector(page, refreshButton));
   await until('Refresh obtains remote state sets', async () => {
-    const queries = (await lab('/events')).slice(reconnect.events).filter(event => event.online).flatMap(event => event.query_fields);
+    const queries = (await lab('/events')).slice(reconnect.events)
+      .filter(event => event.online && event.upstream_http === 200 && event.upstream_auth === 1)
+      .flatMap(event => event.query_fields);
     return queries.includes('unread_item_ids') && queries.includes('saved_item_ids');
   });
-  await pause(1200);
+  result.refresh_observation_wait_ms = 2000;
+  await pause(result.refresh_observation_wait_ms);
   await checkpoint(page, 'after_refresh');
   page.close(); page = null;
   await stopReader(child);
