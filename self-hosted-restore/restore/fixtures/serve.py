@@ -27,7 +27,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
     def feed(self, feed_id):
         rss = ET.Element("rss", version="2.0")
         channel = ET.SubElement(rss, "channel")
-        base_url = f"http://127.0.0.1:{self.server.server_port}"
+        base_url = self.server.origin
         element(channel, "title", f"Restore Feed {feed_id.upper()}")
         element(channel, "link", base_url + f"/{feed_id}.xml")
         element(channel, "description", "Synthetic RSS restore test feed")
@@ -57,9 +57,14 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", required=True, type=int)
     parser.add_argument("--phase-file", required=True, type=Path)
+    parser.add_argument("--bind", default="127.0.0.1")
+    parser.add_argument("--origin")
     options = parser.parse_args()
-    with ThreadingHTTPServer(("127.0.0.1", options.port), FixtureHandler) as server:
+    if options.bind != "127.0.0.1" and options.bind != "0.0.0.0":
+        parser.error("Only the instance's loopback or private container network listener is supported")
+    with ThreadingHTTPServer((options.bind, options.port), FixtureHandler) as server:
         server.phase_file = options.phase_file
+        server.origin = options.origin or f"http://127.0.0.1:{server.server_port}"
         server.published_at = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
         server.serve_forever()
 

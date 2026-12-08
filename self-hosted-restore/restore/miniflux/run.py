@@ -6,7 +6,6 @@ import json
 import os
 import re
 import secrets
-import socket
 import subprocess
 import sys
 import tempfile
@@ -21,10 +20,12 @@ from urllib.request import ProxyHandler, Request, build_opener
 VERSION = "2.3.6"
 APP_IMAGE = f"miniflux/miniflux:{VERSION}"
 PG_IMAGE = "postgres:16.13-alpine"
+FIXTURE_IMAGE = "python:3.12-alpine"
 GROUP = "Brew Restore"
 USER = "brew_restore"
 SOURCE_KEYS = ("a", "b")
 FIXTURE_PORT = int(os.environ.get("BREW_RESTORE_FIXTURE_PORT", "19086"))
+FIXTURE_HOST = "brew-restore-fixture.test"
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "serve.py"
 HTTP = build_opener(ProxyHandler({}))
 TITLE_STATE = {
@@ -86,20 +87,8 @@ def image_reference(tag):
     return json.loads(result)[0]
 
 
-def stop_process(process):
-    if process.poll() is None:
-        process.terminate()
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5)
-
-
-def free_port():
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        return listener.getsockname()[1]
+def host_port(name, internal):
+    return int(docker("port", name, f"{internal}/tcp").decode().strip().rsplit(":", 1)[-1])
 
 
 def seed_opml(urls):
@@ -128,10 +117,10 @@ def exported_outline(opml):
     return records
 
 
-def source_window(urls):
+def source_window(urls, probe_origin):
     records = {}
     for key, url in urls.items():
-        status, body = fetch(url)
+        status, body = fetch(f"{probe_origin}/{key}.xml")
         root = ET.fromstring(body)
         items = []
         for item in root.findall("./channel/item"):
@@ -152,24 +141,52 @@ class Trial:
         self.images = images
         self.names = []
         self.prefix = f"brew-restore-{round_number}-{secrets.token_hex(4)}"
+        self.network = f"{self.prefix}-net"
         self.db_name = f"{self.prefix}-db"
+        self.fixture_name = f"{self.prefix}-fixture"
         self.password = secrets.token_urlsafe(24)
         self.auth = "Basic " + base64.b64encode(f"{USER}:{self.password}".encode()).decode()
+        docker("network", "create", self.network)
+        cleanup.callback(docker, "network", "rm", self.network, check=False)
         self.track(
-            self.db_name, "-p", "127.0.0.1::5432", "-e", f"POSTGRES_USER={USER}",
+            self.db_name, "-e", f"POSTGRES_USER={USER}",
             "-e", f"POSTGRES_PASSWORD={self.password}", self.images["postgres"],
         )
-        port = docker("port", self.db_name, "5432/tcp").decode().strip().rsplit(":", 1)[-1]
-        self.db_port = int(port)
-        await_ready(self.database_ready)
+        self.wait_for_container(self.db_name, self.database_ready)
 
     def track(self, name, *args):
-        docker("run", "-d", "--name", name, *args, redact=self.password)
+        docker("run", "-d", "--network", self.network, "--name", name, *args, redact=self.password)
         self.names.append(name)
         self.cleanup.callback(docker, "rm", "-fv", name, check=False)
 
     def database_ready(self):
         return docker("exec", self.db_name, "pg_isready", "-h", "127.0.0.1", "-U", USER).decode()
+
+    def fixture(self, marker):
+        origin = f"http://{FIXTURE_HOST}:{FIXTURE_PORT}"
+        self.track(
+            self.fixture_name, "--network-alias", FIXTURE_HOST, "-p", f"127.0.0.1::{FIXTURE_PORT}",
+            "-v", f"{marker.parent}:/fixture-state:ro", "-v", f"{FIXTURE}:/fixture-server.py:ro",
+            self.images["fixture"], "python", "-u", "/fixture-server.py", "--port", str(FIXTURE_PORT),
+            "--phase-file", f"/fixture-state/{marker.name}", "--bind", "0.0.0.0", "--origin", origin,
+        )
+        urls = {key: f"{origin}/{key}.xml" for key in SOURCE_KEYS}
+        probe = f"http://127.0.0.1:{host_port(self.fixture_name, FIXTURE_PORT)}"
+        return urls, probe
+
+    def fixture_log(self):
+        logs = docker("logs", self.fixture_name, check=False)
+        return b"\n".join([logs.stdout, logs.stderr])
+
+    def wait_for_container(self, name, probe):
+        try:
+            return await_ready(probe)
+        except RuntimeError as error:
+            state = docker("inspect", "--format", "{{json .State}}", name, check=False)
+            logs = docker("logs", "--tail", "30", name, check=False)
+            report = b"\n".join([state.stdout, logs.stdout, logs.stderr]).decode(errors="replace")
+            report = report.replace(self.password, "[redacted]")
+            raise RuntimeError(f"{error}; {name} startup diagnostics:\n{report[:3500]}") from None
 
     def psql(self, database, *args, data=None):
         return docker(
@@ -191,12 +208,9 @@ class Trial:
         )
 
     def open(self, database, initialize):
-        port = free_port()
-        base = f"http://127.0.0.1:{port}"
         flags = [
-            "-e", f"DATABASE_URL=postgres://{USER}:{self.password}@127.0.0.1:{self.db_port}/{database}?sslmode=disable",
-            "-e", f"LISTEN_ADDR=127.0.0.1:{port}", "-e", f"BASE_URL={base}",
-            "-e", "DISABLE_SCHEDULER_SERVICE=1", "-e", "FETCHER_ALLOW_PRIVATE_NETWORKS=1",
+            "-e", f"DATABASE_URL=postgres://{USER}:{self.password}@{self.db_name}/{database}?sslmode=disable",
+            "-p", "127.0.0.1::8080", "-e", "POLLING_FREQUENCY=3600", "-e", "FETCHER_ALLOW_PRIVATE_NETWORKS=1",
             "-e", "FORCE_REFRESH_INTERVAL=0",
         ]
         if initialize:
@@ -204,9 +218,11 @@ class Trial:
                 "-e", "RUN_MIGRATIONS=1", "-e", "CREATE_ADMIN=1", "-e", f"ADMIN_USERNAME={USER}",
                 "-e", f"ADMIN_PASSWORD={self.password}",
             ])
-        self.track(f"{self.prefix}-{database}", "--network", "host", *flags, self.images["app"])
+        name = f"{self.prefix}-{database}"
+        self.track(name, *flags, self.images["app"])
+        base = f"http://127.0.0.1:{host_port(name, 8080)}"
         app = Reader(base, self.auth)
-        app.version = await_ready(lambda: app.request("GET", "/v1/version"))
+        app.version = self.wait_for_container(name, lambda: app.request("GET", "/v1/version"))
         if isinstance(app.version, dict):
             app.version = app.version["version"]
         require(app.version == VERSION, f"Unexpected Miniflux version {app.version}")
@@ -301,11 +317,9 @@ def check_library(label, snapshot, urls, titles, preserved):
 
 
 def refresh_with_evidence(reader, state, fixture_log):
-    log_before = fixture_log.stat().st_size
+    log_before = len(fixture_log().splitlines())
     response = reader.refresh(state)
-    with fixture_log.open("rb") as logfile:
-        logfile.seek(log_before)
-        received = logfile.read().decode(errors="replace").splitlines()
+    received = fixture_log().decode(errors="replace").splitlines()[log_before:]
     requests = {}
     for key in SOURCE_KEYS:
         successes = [line for line in received if re.search(rf'"GET /{key}\.xml HTTP/[^"]+" 200 ', line)]
@@ -326,25 +340,20 @@ def trial_round(round_number, images, output):
         with tempfile.TemporaryDirectory(prefix="brew-miniflux-restore-") as temporary, ExitStack() as cleanup:
             marker = Path(temporary) / "phase.txt"
             marker.write_text("initial", encoding="utf-8")
-            fixture_log = directory / "fixture.log"
-            log = cleanup.enter_context(fixture_log.open("wb"))
-            server = subprocess.Popen([
-                sys.executable, "-u", str(FIXTURE), "--port", str(FIXTURE_PORT), "--phase-file", str(marker),
-            ], stdout=log, stderr=subprocess.STDOUT)
-            cleanup.callback(stop_process, server)
-            urls = {key: f"http://127.0.0.1:{FIXTURE_PORT}/{key}.xml" for key in SOURCE_KEYS}
-            initial = await_ready(lambda: source_window(urls))
+            trial = Trial(cleanup, images, round_number)
+            urls, probe = trial.fixture(marker)
+            cleanup.callback(lambda: (directory / "fixture.log").write_bytes(trial.fixture_log()))
+            initial = trial.wait_for_container(trial.fixture_name, lambda: source_window(urls, probe))
             source_expectations(initial, set(TITLE_STATE))
             result["source_windows"]["initial"] = initial
 
-            trial = Trial(cleanup, images, round_number)
             result["database_public_tables_at_creation"]["origin"] = trial.setup_database("origin")
             origin = trial.open("origin", initialize=True)
             empty = origin.readback()
             require(not empty["feeds"] and empty["entry_count"] == 0, "Fresh source app is not empty")
             result["app_snapshots"]["origin_empty"] = empty
             result["native_actions"]["seed_opml_import"] = origin.restore_opml(seed_opml(urls))
-            result["native_actions"]["origin_initial_refresh"] = refresh_with_evidence(origin, origin.readback(), fixture_log)
+            result["native_actions"]["origin_initial_refresh"] = refresh_with_evidence(origin, origin.readback(), trial.fixture_log)
             initial_entries = origin.readback()
             check_library("origin initial", initial_entries, urls, set(TITLE_STATE), preserved=False)
             origin.set_states(initial_entries["entries"])
@@ -366,7 +375,7 @@ def trial_round(round_number, images, output):
             staged_marker = marker.with_suffix(".next")
             staged_marker.write_text("current", encoding="utf-8")
             staged_marker.replace(marker)
-            current = source_window(urls)
+            current = source_window(urls, probe)
             source_expectations(current, CURRENT)
             result["source_windows"]["current"] = current
             for key in urls:
@@ -381,7 +390,7 @@ def trial_round(round_number, images, output):
             result["app_snapshots"]["opml_empty"] = discarded
             result["native_actions"]["destination_opml_import"] = opml_app.restore_opml(opml)
             imported = opml_app.readback()
-            result["native_actions"]["destination_opml_refresh"] = refresh_with_evidence(opml_app, imported, fixture_log)
+            result["native_actions"]["destination_opml_refresh"] = refresh_with_evidence(opml_app, imported, trial.fixture_log)
             opml_after = opml_app.readback()
             result["app_snapshots"]["opml_after_refresh"] = opml_after
             check_library("OPML", opml_after, urls, CURRENT, preserved=False)
@@ -393,7 +402,7 @@ def trial_round(round_number, images, output):
             full_before = full_app.readback()
             check_library("database restore before refresh", full_before, urls, set(TITLE_STATE), preserved=True)
             result["app_snapshots"]["database_before_refresh"] = full_before
-            result["native_actions"]["destination_database_refresh"] = refresh_with_evidence(full_app, full_before, fixture_log)
+            result["native_actions"]["destination_database_refresh"] = refresh_with_evidence(full_app, full_before, trial.fixture_log)
             full_after = full_app.readback()
             result["app_snapshots"]["database_after_refresh"] = full_after
             check_library("database restore after refresh", full_after, urls, set(TITLE_STATE), preserved=True)
@@ -408,8 +417,10 @@ def trial_round(round_number, images, output):
             result["temporary_containers_removed"] = all(
                 docker("container", "inspect", name, check=False).returncode != 0 for name in trial.names
             )
+            result["temporary_network_removed"] = docker("network", "inspect", trial.network, check=False).returncode != 0
         write_json(directory / "receipt.json", result)
-    require(result["temporary_containers_removed"], "Run-owned containers remain")
+    require(result["temporary_containers_removed"] and result["temporary_network_removed"],
+            "Run-owned containers or network remain")
     print(f"Round {round_number}: OPML re-read 2 current entries, PostgreSQL preserved all 4", flush=True)
     return result
 
@@ -420,7 +431,8 @@ def main():
     require(FIXTURE.is_file(), f"Fixture server missing: {FIXTURE}")
     require(sys.platform.startswith("linux"), "Run on the Linux-hosted test runner")
     require(os.environ.get("GITHUB_ACTIONS") == "true", "Run in the approved disposable GitHub Actions job")
-    images = {"app": image_reference(APP_IMAGE), "postgres": image_reference(PG_IMAGE)}
+    images = {"app": image_reference(APP_IMAGE), "postgres": image_reference(PG_IMAGE),
+              "fixture": image_reference(FIXTURE_IMAGE)}
     report = {"platform": os.environ.get("ImageOS"), "runner_image": os.environ.get("ImageVersion"),
               "application": "Miniflux", "version": VERSION, "images": images, "rounds": []}
     try:

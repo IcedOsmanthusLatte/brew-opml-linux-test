@@ -50,7 +50,10 @@ def instance(name, install=True):
         "--entrypoint", "/bin/sleep", IMAGE, "infinity",
     )
     try:
-        docker("exec", name, "chown", "-R", "www-data:www-data", f"{APP}/data")
+        # Use the official entrypoint's data preparation without starting a web or cron process.
+        docker("exec", "-w", APP, name, "sh", "cli/access-permissions.sh", "--only-userdirs")
+        docker("exec", "-w", APP, name, "php", "cli/prepare.php")
+        docker("exec", "-w", APP, name, "sh", "cli/access-permissions.sh", "--only-userdirs")
         docker("cp", str(HERE / "state.php"), f"{name}:/tmp/brew-state.php")
         if install:
             native(
