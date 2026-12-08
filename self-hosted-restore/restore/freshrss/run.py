@@ -146,8 +146,15 @@ def run_round(number, nonce, temporary, output, fixture_log):
             ET.fromstring(opml)
             (output / f"freshrss-round-{number}.opml").write_bytes(opml)
             # CLI-only container has no web or scheduled worker to write during the snapshot.
-            data_archive = docker("exec", source, "tar", "-C", APP, "-cf", "-", "data").stdout
-            receipt["data_backup"] = {"bytes": len(data_archive), "sha256": sha256(data_archive).hexdigest()}
+            # FreshRSS documents that cache can be rebuilt. Leaving it out makes the first refresh a network read.
+            data_archive = docker(
+                "exec", source, "tar", "--exclude=data/cache", "-C", APP, "-cf", "-", "data",
+            ).stdout
+            receipt["data_backup"] = {
+                "bytes": len(data_archive),
+                "sha256": sha256(data_archive).hexdigest(),
+                "excluded_rebuildable_cache": "data/cache",
+            }
 
         phase.write_text("current", encoding="utf-8")
         receipt["fixture_current"] = live_fixture_titles()
@@ -277,3 +284,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+
