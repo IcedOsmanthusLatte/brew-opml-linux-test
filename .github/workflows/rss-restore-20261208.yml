@@ -1,0 +1,35 @@
+name: Self-hosted RSS recovery test
+
+on:
+  push:
+    branches: [rss-restore-20261208]
+    paths:
+      - .github/workflows/rss-restore-20261208.yml
+      - self-hosted-restore/**
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Restore ${{ matrix.app }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [freshrss, miniflux]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Compare two recovery methods in empty test instances
+        run: bash "self-hosted-restore/restore/${{ matrix.app }}/run.sh" "$RUNNER_TEMP/restore-evidence"
+      - name: Retain synthetic test evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: rss-restore-${{ matrix.app }}
+          path: ${{ runner.temp }}/restore-evidence/
+          if-no-files-found: warn
+          retention-days: 7
