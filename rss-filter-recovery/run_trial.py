@@ -28,7 +28,7 @@ FRESH_DIR = "/var/www/FreshRSS"
 SOURCE = Path(__file__).resolve().parent
 OUT = Path(sys.argv[1]).resolve()
 ROUND = int(sys.argv[2])
-APPS = {"freshrss": "freshrss/freshrss:1.30.4", "miniflux": "miniflux/miniflux:2.3.5"}
+APPS = {"freshrss": "freshrss/freshrss:1.30.4", "miniflux": "miniflux/miniflux:2.3.6"}
 IMAGES = {**APPS, "database": "postgres:16.13-alpine", "fixture": "python:3.12-alpine"}
 FEEDS = ("retained", "removed")
 ITEMS = ("old-title", "old-plain", "new-title", "new-body", "new-web", "new-plain", "after-title")
@@ -257,7 +257,7 @@ class Mini:
         self.version = ready(lambda: self.request("GET", "/v1/version").decode().strip().strip('"'), "Miniflux")
         if self.version.startswith("{"):
             self.version = json.loads(self.version)["version"]
-        if self.version != "2.3.5" or self.read_feeds() or self.stored():
+        if self.version != "2.3.6" or self.read_feeds() or self.stored():
             raise RuntimeError(f"Miniflux did not start with a clean expected version: {self.version!r}.")
 
     def request(self, method, path, data=None, media=None):
