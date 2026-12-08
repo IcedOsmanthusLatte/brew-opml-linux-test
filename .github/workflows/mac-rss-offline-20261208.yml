@@ -1,0 +1,69 @@
+name: Mac RSS offline reading comparison
+
+on:
+  push:
+    branches: [mac-rss-offline-20261208]
+    paths:
+      - mac-runtime/**
+      - .github/workflows/mac-rss-offline-20261208.yml
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: macos-15
+    timeout-minutes: 16
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        app: [netnewswire, vienna]
+        mode: [refresh, preread]
+        trial: [1, 2]
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify official Mac app and prepare a fresh profile
+        shell: bash
+        run: bash mac-runtime/stage.sh '${{ matrix.app }}' '${{ matrix.mode }}' '${{ matrix.trial }}'
+      - name: Test reading before and after the fixture source goes offline
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/proof"
+          python3 -u mac-runtime/fixture/serve.py --log "$GITHUB_WORKSPACE/proof/fixture-requests.jsonl" &
+          fixture_pid=$!
+          trap 'kill "$fixture_pid" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 30); do
+            if curl --silent --fail --max-time 2 'http://127.0.0.1:18765/health' >/dev/null; then break; fi
+            sleep 1
+          done
+          curl --silent --fail --max-time 2 'http://127.0.0.1:18765/health' >/dev/null
+          command -v xcodegen >/dev/null || brew install xcodegen
+          cd mac-runtime
+          xcodegen generate
+          xcodebuild test -project BrewOffline.xcodeproj -scheme BrewOffline \
+            -destination 'platform=macOS,arch=arm64' -parallel-testing-enabled NO \
+            -derivedDataPath "$RUNNER_TEMP/brew-offline-build" \
+            -resultBundlePath "$RUNNER_TEMP/brew-offline.xcresult" \
+            CODE_SIGN_IDENTITY=- | tee "$GITHUB_WORKSPACE/proof/xc-test.log"
+      - name: Preserve XCTest attachments
+        if: always()
+        shell: bash
+        run: |
+          bundle="$RUNNER_TEMP/brew-offline.xcresult"
+          if [[ -d "$bundle" ]]; then
+            mkdir -p proof/test-attachments
+            xcrun xcresulttool export attachments --path "$bundle" --output-path proof/test-attachments
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: mac-rss-offline-${{ matrix.app }}-${{ matrix.mode }}-${{ matrix.trial }}
+          path: proof/
+          if-no-files-found: warn
+          retention-days: 14
