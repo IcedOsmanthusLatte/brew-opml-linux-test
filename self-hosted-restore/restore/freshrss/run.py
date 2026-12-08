@@ -46,7 +46,7 @@ def native(name, *args, data=None, check=True):
 def instance(name, install=True):
     docker(
         "run", "-d", "--name", name, "--network", "host",
-        "--env", "INTERNAL_HOST_ALLOWLIST=127.0.0.1",
+        "--env", f"INTERNAL_HOST_ALLOWLIST=127.0.0.1:{PORT}",
         "--entrypoint", "/bin/sleep", IMAGE, "infinity",
     )
     try:

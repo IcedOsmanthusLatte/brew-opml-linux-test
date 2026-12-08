@@ -211,7 +211,6 @@ class Trial:
         flags = [
             "-e", f"DATABASE_URL=postgres://{USER}:{self.password}@{self.db_name}/{database}?sslmode=disable",
             "-p", "127.0.0.1::8080", "-e", "POLLING_FREQUENCY=3600", "-e", "FETCHER_ALLOW_PRIVATE_NETWORKS=1",
-            "-e", "FORCE_REFRESH_INTERVAL=0",
         ]
         if initialize:
             flags.extend([
@@ -280,7 +279,7 @@ class Reader:
 
     def refresh(self, readback):
         return {
-            url: self.request("PUT", f"/v1/feeds/{item['id']}/refresh?force=true")
+            url: self.request("PUT", f"/v1/feeds/{item['id']}/refresh")
             for url, item in readback["feeds"].items()
         }
 
