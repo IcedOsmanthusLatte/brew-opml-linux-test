@@ -105,7 +105,7 @@ final class NativeOfflineTests: XCTestCase {
             try saveWindow(of: app, name: "vienna-after-import-before-refresh", plan: plan)
             // Vienna selects the last imported folder. A neutral pane prevents the
             // refresh from displaying a fixture article before the cutoff.
-            let neutral = try locateRow(in: app, title: "Trash", sidebar: true)
+            let neutral = try locateRow(in: app, title: "Trash", sidebar: true, appName: plan.app)
             neutral?.click()
             let refreshed = clickMenu(in: app, menu: "File", labels: ["Refresh All Subscriptions"],
                                       evidenceName: "vienna-refresh-all")

@@ -14,9 +14,11 @@ extension NativeOfflineTests {
     func captureReading(
         _ sample: OfflineSample, stage: String, in app: XCUIApplication, plan: OfflinePlan
     ) throws -> [ReadingObservation] {
-        let feed = try locateRow(in: app, title: sample.feed_title, sidebar: true)
+        let feed = try locateRow(in: app, title: sample.feed_title, sidebar: true, appName: plan.app)
         feed?.click()
-        let article = try (feed == nil ? nil : locateRow(in: app, title: sample.article_title, sidebar: false))
+        let article = try (feed == nil ? nil : locateRow(
+            in: app, title: sample.article_title, sidebar: false, appName: plan.app
+        ))
         article?.click()
         if article == nil {
             attachText(String(app.debugDescription.prefix(40_000)), name: "\(stage)-\(sample.id)-unlocated-tree")
@@ -51,9 +53,15 @@ extension NativeOfflineTests {
     }
 
     @MainActor
-    func locateRow(in app: XCUIApplication, title: String, sidebar: Bool) throws -> XCUICoordinate? {
+    func locateRow(
+        in app: XCUIApplication, title: String, sidebar: Bool, appName: String? = nil
+    ) throws -> XCUICoordinate? {
         for _ in 0..<5 {
             let window = mainWindow(in: app)
+            if appName == "vienna",
+               let coordinate = viennaRow(in: window, title: title, sidebar: sidebar) {
+                return coordinate
+            }
             let matching = app.staticTexts.matching(NSPredicate(
                 format: "label BEGINSWITH[c] %@ OR title BEGINSWITH[c] %@ OR identifier == %@",
                 title, title, title
@@ -82,6 +90,49 @@ extension NativeOfflineTests {
             Thread.sleep(forTimeInterval: 0.6)
         }
         return nil
+    }
+
+    @MainActor
+    private func viennaRow(in window: XCUIElement, title: String, sidebar: Bool) -> XCUICoordinate? {
+        let pane = sidebar ? window.outlines.firstMatch : window.tables.firstMatch
+        guard pane.exists else { return nil }
+        let windowBounds = window.frame
+        let paneBounds = pane.frame.intersection(windowBounds)
+        guard windowBounds.width > 0, windowBounds.height > 0, !paneBounds.isEmpty else { return nil }
+
+        // Vienna exposes the displayed text in AX value, including trailing ellipses.
+        // Its static texts can report as disabled even when the parent row is clickable.
+        let matches = pane.staticTexts.allElementsBoundByIndex.filter { element in
+            guard let value = element.value as? String else { return false }
+            return matchesViennaValue(value, expectedTitle: title)
+        }
+        guard matches.count == 1, let match = matches.first,
+              let value = match.value as? String else { return nil }
+        let cell = match.frame.intersection(paneBounds)
+        guard !cell.isEmpty else { return nil }
+        let clickX = cell.minX + min(24, cell.width / 2)
+        let offset = CGVector(dx: (clickX - windowBounds.minX) / windowBounds.width,
+                              dy: (cell.midY - windowBounds.minY) / windowBounds.height)
+        print("BREW_VIENNA_AX_ROW sidebar=\(sidebar) expected=\(title) captured=\(value) offset=\(offset)")
+        return window.coordinate(withNormalizedOffset: offset)
+    }
+
+    private func matchesViennaValue(_ value: String, expectedTitle: String) -> Bool {
+        let visible = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if visible.caseInsensitiveCompare(expectedTitle) == .orderedSame { return true }
+
+        let ellipsisLength: Int
+        if visible.hasSuffix("...") {
+            ellipsisLength = 3
+        } else if visible.hasSuffix("…") {
+            ellipsisLength = 1
+        } else {
+            return false
+        }
+        let prefix = String(visible.dropLast(ellipsisLength)).trimmingCharacters(in: .whitespaces)
+        // "Brew Fixture" alone is shared. Require at least two more letters and
+        // match the beginning of the expected title within the appropriate pane.
+        return textKey(prefix).count >= 13 && expectedTitle.lowercased().hasPrefix(prefix.lowercased())
     }
 
     @MainActor

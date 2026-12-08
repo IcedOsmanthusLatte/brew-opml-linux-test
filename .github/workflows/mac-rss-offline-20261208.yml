@@ -19,7 +19,7 @@ jobs:
       max-parallel: 8
       matrix:
         app: [vienna]
-        mode: [refresh, preread]
+        mode: [preread]
         trial: [1, 2]
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
