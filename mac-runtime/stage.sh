@@ -5,7 +5,7 @@ app="$1"; mode="$2"; round="$3"
 case "$mode" in refresh|preread) ;; *) exit 2 ;; esac
 [[ "$round" = 1 || "$round" = 2 ]]
 scratch=/tmp/brew-mac-offline
-proof="${BREW_OFFLINE_PROOF_DIR:-$GITHUB_WORKSPACE/proof}"
+proof="${BREW_OFFLINE_PROOF_DIR:-$scratch/proof}"
 mkdir -p "$scratch/apps" "$proof"
 [[ "$(uname -m)" = arm64 ]]
 sw_vers > "$proof/macos.txt"

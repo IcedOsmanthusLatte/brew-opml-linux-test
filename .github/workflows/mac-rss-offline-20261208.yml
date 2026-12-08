@@ -34,8 +34,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$GITHUB_WORKSPACE/proof"
-          python3 -u mac-runtime/fixture/serve.py --log "$GITHUB_WORKSPACE/proof/fixture-requests.jsonl" &
+          mkdir -p "$GITHUB_WORKSPACE/proof" /tmp/brew-mac-offline/proof
+          python3 -u mac-runtime/fixture/serve.py --log /tmp/brew-mac-offline/proof/fixture-requests.jsonl &
           fixture_pid=$!
           trap 'kill "$fixture_pid" 2>/dev/null || true' EXIT
           for attempt in $(seq 1 30); do
@@ -55,10 +55,16 @@ jobs:
         if: always()
         shell: bash
         run: |
+          tmp_proof=/tmp/brew-mac-offline/proof
+          if [[ -d "$tmp_proof" ]]; then
+            mkdir -p proof
+            cp -a "$tmp_proof/." proof/
+          fi
           bundle="$RUNNER_TEMP/brew-offline.xcresult"
           if [[ -d "$bundle" ]]; then
             mkdir -p proof/test-attachments
             xcrun xcresulttool export attachments --path "$bundle" --output-path proof/test-attachments
+            python3 mac-runtime/attachments.py proof/test-attachments proof
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()

@@ -128,7 +128,8 @@ final class NativeOfflineTests: XCTestCase {
 
         let beforeCutoff = (try? Data(contentsOf: fixtureLog)) ?? Data()
         let preLog = "before-cutoff-requests.jsonl"
-        try beforeCutoff.write(to: plan.proofURL(preLog))
+        try? beforeCutoff.write(to: plan.proofURL(preLog))
+        attachText(String(decoding: beforeCutoff, as: UTF8.self), name: "before-cutoff-requests")
         proof.before_cutoff_log = preLog
         let receipt = try curl(plan, path: "/cutoff", method: "POST")
         proof.network["cutoff_receipt"] = receipt
@@ -155,6 +156,10 @@ final class NativeOfflineTests: XCTestCase {
         expandSidebar(in: app)
         proof.restart_confirmed = true
         try saveWindow(of: app, name: "reopened-after-cutoff", plan: plan)
+        if plan.app == "vienna", plan.mode == "preread",
+           let excerpt = plan.samples.first(where: { $0.id == "excerpt" }) {
+            proof.observations.append(try captureRestoredViennaView(excerpt, in: app, plan: plan))
+        }
         for sample in plan.samples {
             proof.observations.append(contentsOf: try captureReading(sample, stage: "offline", in: app, plan: plan))
         }

@@ -21,11 +21,15 @@ extension NativeOfflineTests {
         if article == nil {
             attachText(String(app.debugDescription.prefix(40_000)), name: "\(stage)-\(sample.id)-unlocated-tree")
         }
+        let preserveViennaWebSetting = plan.app == "vienna" && plan.mode == "preread" &&
+            stage == "offline" && sample.id == "excerpt"
+        let readingMethod = preserveViennaWebSetting ? "selected_article_preserving_preread_setting" : "selected_article"
         let defaultObservation = try observe(
-            sample, stage: stage, method: "selected_article", in: app, plan: plan,
+            sample, stage: stage, method: readingMethod, in: app, plan: plan,
             feedSelected: feed != nil, articleSelected: article != nil
         )
-        guard sample.id == "excerpt", article != nil, !defaultObservation.full_body_visible else {
+        guard sample.id == "excerpt", article != nil, !defaultObservation.full_body_visible,
+              !preserveViennaWebSetting else {
             return [defaultObservation]
         }
         guard let method = openFullArticle(in: app, appName: plan.app, stage: stage) else {
@@ -36,6 +40,14 @@ extension NativeOfflineTests {
             feedSelected: true, articleSelected: true
         )
         return [defaultObservation, pageObservation]
+    }
+
+    @MainActor
+    func captureRestoredViennaView(
+        _ sample: OfflineSample, in app: XCUIApplication, plan: OfflinePlan
+    ) throws -> ReadingObservation {
+        try observe(sample, stage: "offline_reopened_before_selection", method: "restored_window",
+                    in: app, plan: plan, feedSelected: false, articleSelected: false, canScroll: false)
     }
 
     @MainActor
@@ -60,7 +72,10 @@ extension NativeOfflineTests {
                 let position = $0.1
                 let inColumn = sidebar ? position.midX < 0.34 : position.midX < 0.64 && position.midX > 0.08
                 let seeRow = position.midY < 0.93 && position.midY > 0.06
-                return inColumn && seeRow && textKey($0.0).hasPrefix(key)
+                // The default NetNewsWire sidebar truncates long labels. The twelfth
+                // letter still distinguishes the two fixture names (full vs excerpt).
+                let label = textKey($0.0)
+                return inColumn && seeRow && (label.hasPrefix(key) || label.hasPrefix(String(key.prefix(12))))
             }) {
                 return rowCoordinate(in: app, box: row.1)
             }
@@ -125,7 +140,7 @@ extension NativeOfflineTests {
     @MainActor
     private func observe(
         _ sample: OfflineSample, stage: String, method: String, in app: XCUIApplication, plan: OfflinePlan,
-        feedSelected: Bool, articleSelected: Bool
+        feedSelected: Bool, articleSelected: Bool, canScroll: Bool = true
     ) throws -> ReadingObservation {
         let prefix = "\(stage)-\(sample.id)-\(method)"
         let threshold = 150
@@ -159,7 +174,7 @@ extension NativeOfflineTests {
             }
             markerPixels = max(markerPixels, frame.markerPixels)
             if fullBodyVisible && markerPixels >= threshold { break }
-            if index == 0 || articlePane == nil {
+            if index == 0 || articlePane == nil || !canScroll {
                 // Give both the initial page and an image arriving late time to finish loading.
                 Thread.sleep(forTimeInterval: 1.2)
             } else {
@@ -188,11 +203,16 @@ extension NativeOfflineTests {
         let shot = element.screenshot()
         let data = shot.pngRepresentation
         let file = name + ".png"
-        try data.write(to: plan.proofURL(file))
+        try? data.write(to: plan.proofURL(file))
+        keepScreenshot(shot, name: name)
         let screenshotOCR = try recognizedText(data)
-        let relevantText = articlePane != nil ? screenshotOCR.map { $0.0 }
-            : screenshotOCR.filter { $0.1.midX > 0.60 }.map { $0.0 }
-        let pixels = countMarkerPixels(in: data, marker: sample.marker, paneOnly: articlePane != nil)
+        let relevantText = screenshotOCR.filter { row in
+            if articlePane != nil { return true }
+            if plan.app == "vienna" { return row.1.midX > 0.31 && row.1.midY < 0.46 }
+            return row.1.midX > 0.57
+        }.map { $0.0 }
+        let pixels = countMarkerPixels(in: data, marker: sample.marker,
+                                       paneOnly: articlePane != nil, appName: plan.app)
         return ProofFrame(text: relevantText, markerPixels: pixels, file: file)
     }
 
@@ -206,22 +226,31 @@ extension NativeOfflineTests {
         }.sorted { $0.1.midY > $1.1.midY }
     }
 
-    private func countMarkerPixels(in data: Data, marker: [Int], paneOnly: Bool) -> Int {
+    private func countMarkerPixels(in data: Data, marker: [Int], paneOnly: Bool, appName: String) -> Int {
         guard marker.count == 3,
               let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
-              let color = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+              let screenshot = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              let color = CGColorSpace(name: CGColorSpace.sRGB) else { return 0 }
+        let image: CGImage
+        if paneOnly {
+            image = screenshot
+        } else {
+            let x = Int(Double(screenshot.width) * (appName == "vienna" ? 0.31 : 0.57))
+            let y = Int(Double(screenshot.height) * (appName == "vienna" ? 0.54 : 0.08))
+            let bounds = CGRect(x: x, y: y, width: screenshot.width - x, height: screenshot.height - y)
+            guard let detail = screenshot.cropping(to: bounds) else { return 0 }
+            image = detail
+        }
+        guard let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
                                       bytesPerRow: image.width * 4, space: color,
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return 0 }
         context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
         guard let bytes = context.data?.assumingMemoryBound(to: UInt8.self) else { return 0 }
 
         var count = 0
-        let startX = paneOnly ? 0 : Int(Double(image.width) * 0.64)
         let tolerance = 15
         for y in stride(from: 0, to: image.height, by: 2) {
-            for x in stride(from: startX, to: image.width, by: 2) {
+            for x in stride(from: 0, to: image.width, by: 2) {
                 let offset = y * context.bytesPerRow + x * 4
                 if abs(Int(bytes[offset]) - marker[0]) <= tolerance &&
                     abs(Int(bytes[offset + 1]) - marker[1]) <= tolerance &&
@@ -238,7 +267,11 @@ extension NativeOfflineTests {
         let window = mainWindow(in: app)
         guard window.exists else { return }
         let shot = window.screenshot()
-        try shot.pngRepresentation.write(to: plan.proofURL(name + ".png"))
+        try? shot.pngRepresentation.write(to: plan.proofURL(name + ".png"))
+        keepScreenshot(shot, name: name)
+    }
+
+    private func keepScreenshot(_ shot: XCUIScreenshot, name: String) {
         let artifact = XCTAttachment(screenshot: shot)
         artifact.name = "brew-" + name
         artifact.lifetime = .keepAlways
