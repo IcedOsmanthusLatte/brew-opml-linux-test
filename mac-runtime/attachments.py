@@ -9,7 +9,7 @@ import sys
 
 source, proof = map(Path, sys.argv[1:3])
 manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
-label = re.compile(r"^brew-([a-z0-9-]+)(?:$|[_.])")
+label = re.compile(r"^brew-([a-z0-9_-]+)_\d+_[0-9A-Fa-f-]+\.[a-z]+$")
 structured = {"reading-observations": ".json", "before-cutoff-requests": ".jsonl"}
 
 for test in manifest:

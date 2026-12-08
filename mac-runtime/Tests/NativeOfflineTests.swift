@@ -101,9 +101,20 @@ final class NativeOfflineTests: XCTestCase {
         try chooseInput(in: app, path: plan.fixture_path)
         finishImportIfPresent(in: app)
         expandSidebar(in: app)
-        for sample in plan.samples {
-            let feedFound = try locateRow(in: app, title: sample.feed_title, sidebar: true)
-            XCTAssertNotNil(feedFound, "Fixture subscription absent: \(sample.feed_title)")
+        if plan.app == "vienna" {
+            try saveWindow(of: app, name: "vienna-after-import-before-refresh", plan: plan)
+            // Vienna selects the last imported folder. A neutral pane prevents the
+            // refresh from displaying a fixture article before the cutoff.
+            let neutral = try locateRow(in: app, title: "Trash", sidebar: true)
+            neutral?.click()
+            let refreshed = clickMenu(in: app, menu: "File", labels: ["Refresh All Subscriptions"],
+                                      evidenceName: "vienna-refresh-all")
+            XCTAssertTrue(refreshed, "Vienna's native refresh command was unavailable")
+        } else {
+            for sample in plan.samples {
+                let feedFound = try locateRow(in: app, title: sample.feed_title, sidebar: true)
+                XCTAssertNotNil(feedFound, "Fixture subscription absent: \(sample.feed_title)")
+            }
         }
         let fixtureLog = plan.proofURL("fixture-requests.jsonl")
         proof.feed_download_verified = waitForFeedDownloads(plan.samples, in: fixtureLog, timeout: 15)

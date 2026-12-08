@@ -20,7 +20,7 @@ xcodebuild test -project BrewOffline.xcodeproj -scheme BrewOffline \
 
 Use each combination of `netnewswire|vienna`, `refresh|preread`, and `1|2`. The runner should copy the temporary proof folder into its artifacts and export XCTest attachments on success or failure. XCTest attachments are retained even if the UI runner disallows writing directly to the proof folder. Direct screenshots, versions, source signatures, the run config, and the pre-cutoff and full request logs accompany `reading-observations.json`. If a row cannot be located, refer to its accessibility tree in the XCTest report.
 
-- Refresh mode does not select either article before the outage. Request logs show any client prefetching that happened during normal feed import or refresh.
+- Refresh mode does not select either article before the outage. Vienna uses its native Refresh All Subscriptions command from a neutral pane. Request logs show any client prefetching that happened during normal feed import or refresh.
 - Pre-read mode opens each article before the outage and captures its displayed text and image. It tries NetNewsWire Reader View or Vienna's Folder → Use Web Page for Articles for an excerpt that lacks its full text.
 - Vienna pre-read captures the reopened window before selecting an item. When reopening the excerpt, it leaves the prior web-page setting in place to evaluate that same choice after restart.
 - Each test closes the local fixture listener, verifies that the health, feed, original article, and image URLs refuse connections in two passes, then quits and reopens the reader before recording the same items. Internet access outside the fixture is unaffected.
